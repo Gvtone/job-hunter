@@ -1337,12 +1337,29 @@
       "main": [
         [
           {
-            "node": "Select Current Term Offset",
+            "node": "Wait Before Scraping",
             "type": "main",
             "index": 0
-          },
+          }
+        ]
+      ]
+    },
+    "Mark LLM Failed": {
+      "main": [
+        [
           {
-            "node": "Insert New Terms",
+            "node": "Wait Before Asking",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Drop LLM Failures": {
+      "main": [
+        [
+          {
+            "node": "Compute Verdict",
             "type": "main",
             "index": 0
           }
