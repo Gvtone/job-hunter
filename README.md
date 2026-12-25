@@ -1,6 +1,6 @@
 # Job Hunter
 
-An automated job discovery pipeline that scrapes backend/fullstack listings from Indeed and LinkedIn, has an LLM judge each one against a personal fit profile, applies deterministic rules in code to decide what's worth my time, and notifies me on Telegram. A companion Telegram bot tracks what I do with each alert.
+An automated job discovery pipeline that scrapes backend, full stack, automation and AI listings from Indeed and LinkedIn, has an LLM judge each one against a personal fit profile, applies deterministic rules in code to decide what's worth my time, and notifies me on Telegram. A companion Telegram bot tracks what I do with each alert.
 
 Built to solve a real constraint: I'm a backend developer with a Return of Service (ROS) obligation to DOST-SEI, which means my employer must be a Philippine-registered entity. Most job boards don't let you filter for that, so I built a pipeline that does.
 
@@ -11,7 +11,7 @@ Every run, the pipeline:
 1. Pulls a rotating set of search terms, each with its own result offset, so repeated runs surface new listings instead of re-scraping the same top results
 2. Scrapes Indeed and LinkedIn via [JobSpy](https://github.com/speedyapply/JobSpy) through a small Flask wrapper
 3. Tags every result with the search term that found it, deduplicates within the batch (merging terms when several found the same job), and skips anything already stored in Postgres
-4. Sends each new job to an LLM, which returns **judgments only**: employer ROS status, work setup, office days, whether the office is in range, whether it's a development role, and three subscores
+4. Sends each new job to an LLM, which returns **judgments only**: employer ROS status, work setup, office days, which area the office is in (Laguna, rest of Calabarzon, Metro Manila, or far), whether it's a development role, and three subscores
 5. Runs those judgments through a **Compute Verdict** code node that owns every rule: dates, thresholds, salary math, gates, flags, and the final apply decision
 6. Stores every evaluated job, pass or fail, with the judgments, the computed verdict, and the rules version that produced it
 7. Sends a Telegram alert with ❤️ / ✅ / 🔗 buttons only for jobs that pass every gate and score 5+ out of 10
@@ -44,7 +44,7 @@ Two workflows, one per trigger: a scheduled **pipeline** and an event-driven **b
 
 The workflow is its own error workflow: if any run fails, an **Error Trigger** sends a separate 🔴 Telegram message, so a crash never looks like a quiet job market.
 
-### Bot ([`n8n/job-hunter-bot.json`](./n8n/job-hunter-bot.json))
+### Bot ([`n8n/job-hunter-bot-workflow.json`](./n8n/job-hunter-bot-workflow.json))
 
 1. **Telegram Trigger** (messages and button taps)
 2. **If: Authorized** checks the sender's Telegram ID against mine; the false branch is deliberately unconnected, so strangers get no response at all
@@ -63,21 +63,22 @@ Now the LLM returns **required fields** (true/false/null or enums, never optiona
 
 A gate zeroes the total score but **keeps the subscores**, so near-misses stay visible for tuning.
 
-| Gate             | Rule                                                                                                                                |
-| ---------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
-| `OLD JOB POST`   | Posted more than 31 days ago                                                                                                        |
-| `ONSITE`         | Office every working day                                                                                                            |
-| `OFFICE 3+ DAYS` | Hybrid with more than 2 required office days                                                                                        |
-| `LOCATION FAR`   | Office clearly outside ~100km of Santa Cruz, Laguna                                                                                 |
-| `STACK MISMATCH` | An out-of-ecosystem stack (Java enterprise, .NET, SAP, low-code platforms, legacy desktop, mobile-only) is the role's primary stack |
-| `NOT DEV ROLE`   | The main job is QA, IT support, site administration, social media, data entry, or a student program                                 |
+| Gate              | Rule                                                                                                                                                         |
+| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `OLD JOB POST`    | Posted more than 31 days ago                                                                                                                                 |
+| `LOCATION FAR`    | Office clearly outside Laguna, the rest of Calabarzon and Metro Manila                                                                                       |
+| `PAY BELOW FLOOR` | Even the top of the stated pay is under ₱40,000 a month                                                                                                      |
+| `STACK MISMATCH`  | An out-of-ecosystem stack (Java enterprise, .NET, SAP, legacy desktop, mobile-only, embedded/firmware, OutSystems, Mendix) is the role's primary stack      |
+| `NOT DEV ROLE`    | The main job is QA, IT support, web design or site administration, social media or marketing, data entry, PLC or industrial automation, or a student program |
 
-Unclear or missing inputs **never gate**: an unstated work setup becomes `SETUP UNCLEAR`, a missing date becomes `DATE UNKNOWN`, and the job still gets through. A noisy alert costs a few seconds; a wrongly gated job is invisible forever.
+Work setup no longer gates (rules v7). Onsite and hybrid roles get descriptive flags instead: `ONSITE`, `HYBRID`, or `OFFICE 3+ DAYS`. A Metro Manila or Calabarzon role with more than 2 office days a week also gets `NEEDS MOVE`, which raises the salary bar (see Subscores).
+
+Unclear or missing inputs **never gate**: an unstated work setup becomes `SETUP UNCLEAR`, an unstated office location `LOCATION UNCLEAR`, a missing date `DATE UNKNOWN`, missing pay `SALARY UNKNOWN`, and the job still gets through. A noisy alert costs a few seconds; a wrongly gated job is invisible forever.
 
 ### Subscores (0–10)
 
-- **Stack fit (0–3), LLM:** a closed list of out-of-ecosystem stacks scores 0 only when that stack is _primary_ (in the title, or the main build platform). "Nice to have" mentions don't count.
-- **Experience (0–2), LLM:** junior/1–2 years scores 2; more than 3 years scores 0 and code adds `REACH ROLE`.
+- **Stack fit (0–3), LLM:** scored against three equal tracks: backend and full stack, automation, and AI. A closed list of out-of-ecosystem stacks scores 0 only when that stack is _primary_ (in the title, or the main build platform); "nice to have" mentions don't count. Microsoft Power Platform counts as automation, not out of ecosystem.
+- **Salary (0–2), code:** JobSpy's structured salary first, the LLM's stated figure as fallback, converted to monthly PHP and scored on the midpoint of the range: 2 at ₱45,000 or more, 1 at ₱40,000 or more. When a role needs a move (`NEEDS MOVE`), the bars rise to ₱50,000 and ₱45,000.
 - **Green/red flags (0–3), LLM:** employer signals such as PH address, named EOR, junior-friendly language, time tracking, anonymous employer.
 - **Salary (0–2), code:** JobSpy's structured salary first, the LLM's stated figure as fallback, always the bottom of any range, converted to monthly PHP and scored against two floors.
 
@@ -96,9 +97,9 @@ Each row stores `rules_version`, so a rule change never mixes old and new scorin
 ```sql
 -- must return 0 (first confirm rows exist for this version)
 SELECT count(*) FROM job_hunter.jobs
-WHERE rules_version = 6
+WHERE rules_version = 7
   AND llm_score <> CASE
-    WHEN llm_flags && ARRAY['OLD JOB POST','LOCATION FAR','ONSITE','OFFICE 3+ DAYS',
+    WHEN llm_flags && ARRAY['OLD JOB POST','LOCATION FAR','PAY BELOW FLOOR',
                             'STACK MISMATCH','NOT DEV ROLE']::text[] THEN 0
     ELSE score_stack + score_experience + score_flags + score_salary
   END;
@@ -184,4 +185,4 @@ Everything lives in the `job_hunter` schema:
 
 An early representative run: 105 jobs scraped across 6 search terms and 2 sites → 81 after within-batch dedup → 60 after cross-run dedup → 12 alerts.
 
-Moving the rules into code made the alerts much stricter and much cleaner. Recent runs typically produce a handful of alerts, nearly all real development roles within commuting range or remote. The most common rejections are accurate: the junior NestJS market in the Philippines is thin, and most matching listings ask for 3–6+ years, which the pipeline marks as a reach rather than a match.
+Moving the rules into code made the alerts much stricter and much cleaner. Under the v6 rules (remote and commutable roles only), runs typically produced a handful of alerts, nearly all real development roles. Rules v7 (December 2026) opened onsite and hybrid roles in Metro Manila and Calabarzon, added automation and AI tracks, and set a ₱40,000 floor. The most common rejections are accurate: the junior NestJS market in the Philippines is thin, and most matching listings ask for 3–6+ years, which the pipeline marks as a reach rather than a match.
